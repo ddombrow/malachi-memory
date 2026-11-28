@@ -10,7 +10,7 @@ import (
 )
 
 // Version is reported by --version and in serverInfo.
-const Version = "1.0.0"
+const Version = "1.1.0"
 
 const modern = "2026-07-28"
 
