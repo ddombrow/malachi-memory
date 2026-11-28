@@ -157,21 +157,21 @@ func TestIndexMatchesScan(t *testing.T) {
 func dumpIndex(t *testing.T, s *Store) map[string]string {
 	t.Helper()
 	out := map[string]string{}
-	iter, err := s.db.NewIter(&pebble.IterOptions{LowerBound: postingPrefix, UpperBound: prefixEnd(postingPrefix)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	for iter.First(); iter.Valid(); iter.Next() {
-		out[string(iter.Key())] = string(iter.Value())
-	}
-	iter.Close()
-	for _, key := range [][]byte{docCountKey, indexVersionKey} {
-		v, err := s.getUint(key)
+	for _, prefix := range [][]byte{postingPrefix, docCountPrefix} {
+		iter, err := s.db.NewIter(&pebble.IterOptions{LowerBound: prefix, UpperBound: prefixEnd(prefix)})
 		if err != nil {
 			t.Fatal(err)
 		}
-		out[string(key)] = fmt.Sprint(v)
+		for iter.First(); iter.Valid(); iter.Next() {
+			out[string(iter.Key())] = string(iter.Value())
+		}
+		iter.Close()
 	}
+	v, err := s.getUint(indexVersionKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out[string(indexVersionKey)] = fmt.Sprint(v)
 	return out
 }
 
@@ -188,8 +188,8 @@ func TestIndexRebuildEquivalent(t *testing.T) {
 			t.Fatalf("rebuilt index differs: %d keys incremental, %d rebuilt", len(incremental), len(rebuilt))
 		}
 		all, _ := s.Memories()
-		if got := dumpIndex(t, s)[string(docCountKey)]; got != fmt.Sprint(len(all)) {
-			t.Fatalf("doc count %s, %d memories", got, len(all))
+		if got, _ := s.getUint(docCountKey(0)); got != uint64(len(all)) {
+			t.Fatalf("doc count %d, %d memories", got, len(all))
 		}
 	})
 }
@@ -200,7 +200,7 @@ func TestForgetRemovesPostings(t *testing.T) {
 		if ok, err := s.Forget(id); err != nil || !ok {
 			t.Fatal(ok, err)
 		}
-		if index := dumpIndex(t, s); len(index) != 2 || index[string(docCountKey)] != "0" {
+		if index := dumpIndex(t, s); len(index) != 1 {
 			t.Fatalf("index after forgetting the only memory = %v", index)
 		}
 	})

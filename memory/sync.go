@@ -17,8 +17,13 @@ import (
 //
 // Merge rules: a memory is added unless its id has a tombstone or it is
 // already present; a tombstone deletes the memory with that id, if any, and
-// is kept. Both delivery orders converge, and repeating a line changes
-// nothing.
+// is kept. A memory already present takes the incoming scope if that was set
+// later (moved, then scope name, decides), so the latest Db.Move wins. Every
+// delivery order converges, and repeating a line changes nothing.
+//
+// A memory's scope travels by name, and is left out for global, so a stream
+// from a store without scopes reads as all global. Scope numbers never leave
+// a store.
 type syncLine struct {
 	Memory    *syncMemory `json:"memory,omitempty"`
 	Tombstone *syncTomb   `json:"tombstone,omitempty"`
@@ -29,6 +34,8 @@ type syncMemory struct {
 	Text    string   `json:"text"`
 	Topics  []string `json:"topics"`
 	Created int64    `json:"created"`
+	Scope   string   `json:"scope,omitempty"`
+	Moved   int64    `json:"moved,omitempty"`
 }
 
 type syncTomb struct {
@@ -36,9 +43,10 @@ type syncTomb struct {
 	DeletedAt int64 `json:"deleted_at"`
 }
 
-// Export writes the store's memories and tombstones to w as a sync stream.
+// Export writes the store's memories in every scope and its tombstones to w
+// as a sync stream.
 func (s *Store) Export(w io.Writer) error {
-	memories, err := s.Memories()
+	memories, err := s.allMemories()
 	if err != nil {
 		return err
 	}
@@ -49,7 +57,11 @@ func (s *Store) Export(w io.Writer) error {
 	bw := bufio.NewWriter(w)
 	enc := json.NewEncoder(bw)
 	for _, m := range memories {
-		if err := enc.Encode(syncLine{Memory: &syncMemory{ID: m.ID, Text: m.Text, Topics: m.Topics, Created: m.Created}}); err != nil {
+		scope := m.Scope
+		if scope == GlobalScope {
+			scope = ""
+		}
+		if err := enc.Encode(syncLine{Memory: &syncMemory{ID: m.ID, Text: m.Text, Topics: m.Topics, Created: m.Created, Scope: scope, Moved: m.moved}}); err != nil {
 			return err
 		}
 	}
@@ -74,8 +86,9 @@ func (s *Store) Export(w io.Writer) error {
 	return bw.Flush()
 }
 
-// Import merges a sync stream from r into the store and reports how many
-// memories were added and how many deletions applied.
+// Import merges a sync stream from r into the store, in every scope whatever
+// the session's, and reports how many memories were added or moved to
+// another scope and how many deletions applied.
 //
 // Each line commits on its own. Topic counts and the document count are read
 // from the database while a batch is built, so a batch could not hold two
@@ -117,20 +130,43 @@ func (s *Store) importMemory(m *syncMemory) (bool, error) {
 	if text == "" || m.ID == (ID{}) {
 		return false, errors.New("sync memory needs an id and text")
 	}
+	scope := GlobalScope
+	if m.Scope != "" {
+		var err error
+		if scope, err = ValidateScope(m.Scope); err != nil {
+			return false, fmt.Errorf("sync memory %s: %w", m.ID, err)
+		}
+	}
 	gone, err := s.hasTombstone(m.ID)
 	if err != nil || gone {
 		return false, err
 	}
-	existing, err := s.Get(m.ID)
-	if err != nil || existing != nil {
+	existing, err := s.get(m.ID)
+	if err != nil {
 		return false, err
+	}
+	if existing != nil {
+		// Keep whichever scope was set later; the name breaks a tie so both
+		// stores pick the same one.
+		if m.Moved < existing.moved || m.Moved == existing.moved && scope <= existing.Scope {
+			return false, nil
+		}
+		return scope != existing.Scope, s.move(existing, scope, m.Moved)
 	}
 	batch := s.db.NewBatch()
 	defer batch.Close()
-	if err = s.putMemory(batch, memoryRecord{ID: m.ID, Text: text, Created: m.Created}, normalizeTopics(m.Topics)); err != nil {
+	num, err := s.scopeNumberFor(batch, scope)
+	if err != nil {
 		return false, err
 	}
-	return true, batch.Commit(pebble.Sync)
+	if err = s.putMemory(batch, memoryRecord{ID: m.ID, Text: text, Created: m.Created, Scope: num, Moved: m.Moved}, normalizeTopics(m.Topics)); err != nil {
+		return false, err
+	}
+	if err = batch.Commit(pebble.Sync); err != nil {
+		return false, err
+	}
+	s.learnScope(scope, num)
+	return true, nil
 }
 
 // importTombstone applies a deletion. Two replicas can forget the same memory
@@ -144,7 +180,7 @@ func (s *Store) importTombstone(t *syncTomb) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	m, err := s.Get(t.ID)
+	m, err := s.get(t.ID)
 	if err != nil {
 		return false, err
 	}

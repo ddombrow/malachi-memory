@@ -18,21 +18,41 @@ import (
 )
 
 // Memory is a memory node with the topics its ABOUT edges point to, in the
-// order they were given.
+// order they were given, and the scope it belongs to.
 type Memory struct {
 	ID      ID       `json:"id"`
 	Text    string   `json:"text"`
 	Topics  []string `json:"topics"`
 	Created int64    `json:"created"`
+	Scope   string   `json:"scope"`
+
+	scope uint64 // the scope's number in this store
+	moved int64  // when it was last moved to another scope, or 0
 }
 
-// Store is an open database; path is kept for the backup a migration takes.
+// Store is an open database seen from one session scope: reads return only
+// memories in that scope and in global, and new memories go to that scope.
+// path is kept for the backup a migration takes.
 type Store struct {
 	db   *pebble.DB
 	path string
-}
-type Db struct{ path string }
 
+	scope      string // the session scope's name
+	scopeNum   uint64 // its number, once scopeKnown
+	scopeKnown bool   // false until the scope's first memory is stored
+	all        bool   // every scope is visible (Db.AllScopes)
+	allScopes  []uint64
+}
+
+// Db is a database path and the scope its calls run in.
+type Db struct {
+	path  string
+	scope string
+	all   bool
+}
+
+// NewDb opens or creates the database at path. Its calls run in the global
+// scope; InScope and AllScopes return a Db for others.
 func NewDb(path string) (*Db, error) {
 	if path == "" {
 		return nil, errors.New("database path is empty")
@@ -43,7 +63,7 @@ func NewDb(path string) (*Db, error) {
 	if err := ensurePrivateDir(path); err != nil {
 		return nil, err
 	}
-	db := &Db{path: path}
+	db := &Db{path: path, scope: GlobalScope}
 	// Open once to create the database and check its schema, waiting like any
 	// other call if another server process holds the lock.
 	if _, err := db.With(func(*Store) (string, error) { return "", nil }); err != nil {
@@ -177,8 +197,12 @@ func (d *Db) open(readOnly bool) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Store{db: db, path: d.path}
-	if err = s.checkSchema(readOnly); err != nil {
+	// Migrations run in the global scope, where every migrated memory goes.
+	s := &Store{db: db, path: d.path, scope: GlobalScope, scopeKnown: true}
+	if err = s.checkSchema(readOnly); err == nil {
+		err = s.setScope(d.scope, d.all)
+	}
+	if err != nil {
 		_ = db.Close()
 		return nil, err
 	}
@@ -188,41 +212,55 @@ func (d *Db) open(readOnly bool) (*Store, error) {
 // The database is a small property graph in ordered keys. Graph records are
 // authoritative; nothing else repeats them.
 //
-// Schema v4 (v3 with ULID memory ids, plus tombstones; the search index, whose
-// p/ and meta/ keys are in index.go, is derived):
+// Schema v5 (v4 with scopes; the search index, whose p/, d/ and meta/ keys
+// are in index.go, is derived):
 //
-//	m/<id>               memory node: JSON {id, text, created}
-//	t/<topic>            topic node: number of memories about it (uint64)
-//	e/<topic>\x00<id>    ABOUT edge, topic -> memory (empty value)
-//	r/<id><topic>        ABOUT edge, memory -> topic: its position (uint64)
-//	x/<id>               tombstone of a forgotten memory: JSON {deleted_at}
-//	meta/schema-version  schema version (uint64)
+//	scope/<name>                scope node: its number (uint64)
+//	n/<scope#>                  scope number -> name
+//	m/<id>                      memory node: JSON {id, text, created, scope#, moved}
+//	s/<scope#><id>              IN edge, scope -> memory (empty value)
+//	t/<scope#><topic>           topic node within a scope: its memory count (uint64)
+//	e/<scope#><topic>\x00<id>   ABOUT edge, topic -> memory (empty value)
+//	r/<id><topic>               ABOUT edge, memory -> topic: its position (uint64)
+//	x/<id>                      tombstone of a forgotten memory: JSON {deleted_at}
+//	meta/next-scope             next scope number (uint64)
+//	meta/schema-version         schema version (uint64)
 //
-// Ids are 16 bytes (see id.go), so memories iterate oldest first and the edges
-// of one topic or one memory are contiguous. Topic names cannot contain
-// control characters, so the \x00 after a topic name ends it unambiguously.
-// Tombstones never expire: an id is never reused, so a deleted memory cannot
-// come back when stores are merged (see sync.go).
-const schemaVersion = 4
+// Ids are 16 bytes (see id.go) and scope numbers big-endian uint64s, so
+// memories iterate oldest first and the edges of one scope, topic or memory
+// are contiguous. The global scope is number 0 and has no scope node. Scope
+// numbers are local to a store, never reused, and never leave it: sync
+// streams carry scope names. Topic names cannot contain control characters,
+// so the \x00 after a topic name ends it unambiguously. Tombstones never
+// expire: an id is never reused, so a deleted memory cannot come back when
+// stores are merged (see sync.go).
+const schemaVersion = 5
 
 var (
-	memoryPrefix    = []byte("m/")
-	topicPrefix     = []byte("t/")
-	edgePrefix      = []byte("e/")
-	reversePrefix   = []byte("r/")
-	tombstonePrefix = []byte("x/")
-
+	memoryPrefix     = []byte("m/")
+	scopeEdgePrefix  = []byte("s/")
+	topicPrefix      = []byte("t/")
+	edgePrefix       = []byte("e/")
+	reversePrefix    = []byte("r/")
+	tombstonePrefix  = []byte("x/")
+	scopeNamePrefix  = []byte("scope/")
+	scopeNumPrefix   = []byte("n/")
+	nextScopeKey     = []byte("meta/next-scope")
 	schemaVersionKey = []byte("meta/schema-version")
 )
 
 // now is replaced in tests for deterministic creation times.
 var now = time.Now
 
-// memoryRecord is the stored form of a memory node.
+// memoryRecord is the stored form of a memory node. Scope is the scope's
+// number, left out for global; Moved is when Db.Move last changed it, left
+// out if never, and decides which scope wins when stores are merged.
 type memoryRecord struct {
 	ID      ID     `json:"id"`
 	Text    string `json:"text"`
 	Created int64  `json:"created"`
+	Scope   uint64 `json:"scope,omitempty"`
+	Moved   int64  `json:"moved,omitempty"`
 }
 
 // tombstoneRecord is the stored form of a forgotten memory's tombstone.
@@ -262,8 +300,14 @@ func (s *Store) checkSchema(readOnly bool) error {
 	switch v {
 	case schemaVersion:
 		return s.checkIndex(readOnly)
+	case 4:
+		// v5 keeps v4's ids and tombstones and puts every memory in global.
+		if readOnly {
+			return errNeedsMigration
+		}
+		return s.migrateV4()
 	case 3, 2:
-		// Both keep integer ids; v4 replaces them with ULIDs and adds tombstones.
+		// Both keep integer ids; v4 replaced them with ULIDs and added tombstones.
 		if readOnly {
 			return errNeedsMigration
 		}
@@ -303,25 +347,40 @@ func concat(parts ...[]byte) []byte {
 	return out
 }
 
-func memoryKey(id ID) []byte       { return concat(memoryPrefix, id[:]) }
-func topicKey(topic string) []byte { return concat(topicPrefix, []byte(topic)) }
-func tombstoneKey(id ID) []byte    { return concat(tombstonePrefix, id[:]) }
-func topicEdgesPrefix(topic string) []byte {
-	return concat(edgePrefix, []byte(topic), []byte{0})
+func memoryKey(id ID) []byte    { return concat(memoryPrefix, id[:]) }
+func tombstoneKey(id ID) []byte { return concat(tombstonePrefix, id[:]) }
+func scopeEdgesPrefix(scope uint64) []byte {
+	return concat(scopeEdgePrefix, uint64Bytes(scope))
 }
-func edgeKey(topic string, id ID) []byte {
-	return concat(topicEdgesPrefix(topic), id[:])
+func scopeEdgeKey(scope uint64, id ID) []byte { return concat(scopeEdgesPrefix(scope), id[:]) }
+func scopeTopicsPrefix(scope uint64) []byte   { return concat(topicPrefix, uint64Bytes(scope)) }
+func topicKey(scope uint64, topic string) []byte {
+	return concat(scopeTopicsPrefix(scope), []byte(topic))
+}
+func topicEdgesPrefix(scope uint64, topic string) []byte {
+	return concat(edgePrefix, uint64Bytes(scope), []byte(topic), []byte{0})
+}
+func edgeKey(scope uint64, topic string, id ID) []byte {
+	return concat(topicEdgesPrefix(scope, topic), id[:])
 }
 func memoryEdgesPrefix(id ID) []byte { return concat(reversePrefix, id[:]) }
 func reverseKey(id ID, topic string) []byte {
 	return concat(memoryEdgesPrefix(id), []byte(topic))
 }
 
+// Remember stores a memory in the session scope (global in an AllScopes
+// session).
 func (s *Store) Remember(text string, topics []string) (ID, error) {
-	return s.remember(text, topics, now().Unix(), pebble.Sync)
+	return s.remember(text, topics, s.scope, now().Unix(), pebble.Sync)
 }
 
-func (s *Store) remember(text string, topics []string, created int64, opts *pebble.WriteOptions) (ID, error) {
+// RememberGlobal stores a memory in the global scope, visible from every
+// scope.
+func (s *Store) RememberGlobal(text string, topics []string) (ID, error) {
+	return s.remember(text, topics, GlobalScope, now().Unix(), pebble.Sync)
+}
+
+func (s *Store) remember(text string, topics []string, scope string, created int64, opts *pebble.WriteOptions) (ID, error) {
 	text = strings.TrimSpace(text)
 	if text == "" {
 		return ID{}, errors.New("text is empty")
@@ -330,15 +389,24 @@ func (s *Store) remember(text string, topics []string, created int64, opts *pebb
 	id := newID(created)
 	batch := s.db.NewBatch()
 	defer batch.Close()
-	if err := s.putMemory(batch, memoryRecord{ID: id, Text: text, Created: created}, topics); err != nil {
+	num, err := s.scopeNumberFor(batch, scope)
+	if err != nil {
 		return ID{}, err
 	}
-	return id, batch.Commit(opts)
+	if err := s.putMemory(batch, memoryRecord{ID: id, Text: text, Created: created, Scope: num}, topics); err != nil {
+		return ID{}, err
+	}
+	if err = batch.Commit(opts); err != nil {
+		return ID{}, err
+	}
+	s.learnScope(scope, num)
+	return id, nil
 }
 
-// putMemory adds a memory node with ABOUT edges to normalized topics. Topic
-// counts are read from the database, so a batch must not add two memories
-// about the same new topic; the migration builds its own counts instead.
+// putMemory adds a memory node with its IN edge and ABOUT edges to
+// normalized topics. Topic and document counts are read from the database,
+// so a batch must not add two memories about the same new topic in one
+// scope; the migrations build their own counts instead.
 func (s *Store) putMemory(batch *pebble.Batch, m memoryRecord, topics []string) error {
 	encoded, err := json.Marshal(m)
 	if err != nil {
@@ -347,26 +415,30 @@ func (s *Store) putMemory(batch *pebble.Batch, m memoryRecord, topics []string) 
 	if err = batch.Set(memoryKey(m.ID), encoded, nil); err != nil {
 		return err
 	}
+	if err = batch.Set(scopeEdgeKey(m.Scope, m.ID), nil, nil); err != nil {
+		return err
+	}
 	for pos, topic := range topics {
-		count, err := s.getUint(topicKey(topic))
+		key := topicKey(m.Scope, topic)
+		count, err := s.getUint(key)
 		if err != nil {
 			return err
 		}
-		if err = batch.Set(topicKey(topic), uint64Bytes(count+1), nil); err != nil {
+		if err = batch.Set(key, uint64Bytes(count+1), nil); err != nil {
 			return err
 		}
-		if err = putEdge(batch, m.ID, topic, pos); err != nil {
+		if err = putEdge(batch, m.Scope, m.ID, topic, pos); err != nil {
 			return err
 		}
 	}
-	if err = indexMemory(batch, m.ID, m.Text, topics, m.Created); err != nil {
+	if err = indexMemory(batch, m, topics); err != nil {
 		return err
 	}
-	return s.addDocCount(batch, 1)
+	return s.addDocCount(batch, m.Scope, 1)
 }
 
-func putEdge(batch *pebble.Batch, id ID, topic string, pos int) error {
-	if err := batch.Set(edgeKey(topic, id), nil, nil); err != nil {
+func putEdge(batch *pebble.Batch, scope uint64, id ID, topic string, pos int) error {
+	if err := batch.Set(edgeKey(scope, topic, id), nil, nil); err != nil {
 		return err
 	}
 	return batch.Set(reverseKey(id, topic), uint64Bytes(uint64(pos)), nil)
@@ -388,7 +460,18 @@ func (s *Store) getUint(key []byte) (uint64, error) {
 	return binary.BigEndian.Uint64(value), nil
 }
 
+// Get returns a memory, or nil if there is none with that id in the session
+// scope or global.
 func (s *Store) Get(id ID) (*Memory, error) {
+	m, err := s.get(id)
+	if err != nil || m == nil || !s.visible(m.scope) {
+		return nil, err
+	}
+	return m, nil
+}
+
+// get returns a memory in any scope.
+func (s *Store) get(id ID) (*Memory, error) {
 	value, closer, err := s.db.Get(memoryKey(id))
 	if errors.Is(err, pebble.ErrNotFound) {
 		return nil, nil
@@ -406,7 +489,15 @@ func (s *Store) Get(id ID) (*Memory, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Memory{ID: r.ID, Text: r.Text, Topics: topics, Created: r.Created}, nil
+	return s.memory(r, topics)
+}
+
+func (s *Store) memory(r memoryRecord, topics []string) (*Memory, error) {
+	name, err := s.scopeName(r.Scope)
+	if err != nil {
+		return nil, err
+	}
+	return &Memory{ID: r.ID, Text: r.Text, Topics: topics, Created: r.Created, Scope: name, scope: r.Scope, moved: r.Moved}, nil
 }
 
 // memoryTopics follows a memory's ABOUT edges, in the order they were given.
@@ -438,8 +529,9 @@ func sortedTopics(edges []topicEdge) []string {
 	return out
 }
 
-// Forget deletes a memory and leaves a tombstone, so the id stays deleted when
-// stores are merged.
+// Forget deletes a memory in the session scope or global and leaves a
+// tombstone, so the id stays deleted when stores are merged. A memory in
+// another scope is not found.
 func (s *Store) Forget(id ID) (bool, error) {
 	m, err := s.Get(id)
 	if err != nil || m == nil {
@@ -453,27 +545,39 @@ func (s *Store) Forget(id ID) (bool, error) {
 	return true, batch.Commit(pebble.Sync)
 }
 
-// deleteMemory adds to batch the removal of a memory's node, edges, topic
-// counts and postings, and writes its tombstone.
+// deleteMemory adds to batch the removal of a memory and its tombstone.
 func (s *Store) deleteMemory(batch *pebble.Batch, m *Memory, deletedAt int64) error {
+	if err := s.removeMemory(batch, m); err != nil {
+		return err
+	}
+	return putTombstone(batch, m.ID, deletedAt)
+}
+
+// removeMemory adds to batch the removal of a memory's node, edges, topic
+// counts and postings, without a tombstone: a move puts it back.
+func (s *Store) removeMemory(batch *pebble.Batch, m *Memory) error {
 	if err := batch.Delete(memoryKey(m.ID), nil); err != nil {
 		return err
 	}
+	if err := batch.Delete(scopeEdgeKey(m.scope, m.ID), nil); err != nil {
+		return err
+	}
 	for _, topic := range m.Topics {
-		if err := batch.Delete(edgeKey(topic, m.ID), nil); err != nil {
+		if err := batch.Delete(edgeKey(m.scope, topic, m.ID), nil); err != nil {
 			return err
 		}
 		if err := batch.Delete(reverseKey(m.ID, topic), nil); err != nil {
 			return err
 		}
-		count, err := s.getUint(topicKey(topic))
+		key := topicKey(m.scope, topic)
+		count, err := s.getUint(key)
 		if err != nil {
 			return err
 		}
 		if count <= 1 {
-			err = batch.Delete(topicKey(topic), nil)
+			err = batch.Delete(key, nil)
 		} else {
-			err = batch.Set(topicKey(topic), uint64Bytes(count-1), nil)
+			err = batch.Set(key, uint64Bytes(count-1), nil)
 		}
 		if err != nil {
 			return err
@@ -482,10 +586,7 @@ func (s *Store) deleteMemory(batch *pebble.Batch, m *Memory, deletedAt int64) er
 	if err := unindexMemory(batch, m); err != nil {
 		return err
 	}
-	if err := s.addDocCount(batch, -1); err != nil {
-		return err
-	}
-	return putTombstone(batch, m.ID, deletedAt)
+	return s.addDocCount(batch, m.scope, -1)
 }
 
 // putTombstone records that the memory with id was deleted at deletedAt.
@@ -523,6 +624,7 @@ func (s *Store) tombstoneTime(id ID) (*int64, error) {
 }
 
 // Tombstones returns every forgotten memory's id with the time it was deleted.
+// Tombstones have no scope: an id names one memory in every store.
 func (s *Store) Tombstones() (map[ID]int64, error) {
 	out := map[ID]int64{}
 	iter, err := s.db.NewIter(&pebble.IterOptions{LowerBound: tombstonePrefix, UpperBound: prefixEnd(tombstonePrefix)})
@@ -546,9 +648,26 @@ func (s *Store) Tombstones() (map[ID]int64, error) {
 	return out, errors.Join(iter.Error(), iter.Close())
 }
 
-// Memories returns every memory, oldest first, reading the memory nodes and
-// the memory -> topic edges in two ordered scans.
+// Memories returns every memory in the session scope and global, oldest
+// first.
 func (s *Store) Memories() ([]Memory, error) {
+	all, err := s.allMemories()
+	if err != nil {
+		return nil, err
+	}
+	out := all[:0]
+	for _, m := range all {
+		if s.visible(m.scope) {
+			out = append(out, m)
+		}
+	}
+	return out, nil
+}
+
+// allMemories returns every memory in every scope, oldest first, reading the
+// memory nodes and the memory -> topic edges in two ordered scans. Both have
+// the same keys in v4, so the v4 migration reads them with this too.
+func (s *Store) allMemories() ([]Memory, error) {
 	topics := map[ID][]topicEdge{}
 	edges, err := s.db.NewIter(&pebble.IterOptions{LowerBound: reversePrefix, UpperBound: prefixEnd(reversePrefix)})
 	if err != nil {
@@ -563,43 +682,49 @@ func (s *Store) Memories() ([]Memory, error) {
 	if err = errors.Join(edges.Error(), edges.Close()); err != nil {
 		return nil, err
 	}
-	var out []Memory
-	err = s.scanMemories(false, func(r memoryRecord) bool {
-		out = append(out, Memory{ID: r.ID, Text: r.Text, Topics: sortedTopics(topics[r.ID]), Created: r.Created})
-		return true
-	})
-	return out, err
-}
-
-// scanMemories visits memory nodes in id order, newest first if reverse,
-// until visit returns false.
-func (s *Store) scanMemories(reverse bool, visit func(memoryRecord) bool) error {
 	iter, err := s.db.NewIter(&pebble.IterOptions{LowerBound: memoryPrefix, UpperBound: prefixEnd(memoryPrefix)})
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer iter.Close()
-	valid, step := iter.First(), iter.Next
-	if reverse {
-		valid, step = iter.Last(), iter.Prev
-	}
-	for ; valid; valid = step() {
+	var out []Memory
+	for iter.First(); iter.Valid(); iter.Next() {
 		var r memoryRecord
 		if err = json.Unmarshal(iter.Value(), &r); err != nil {
-			return err
+			return nil, err
 		}
-		if !visit(r) {
-			break
+		m, err := s.memory(r, sortedTopics(topics[r.ID]))
+		if err != nil {
+			return nil, err
 		}
+		out = append(out, *m)
 	}
-	return iter.Error()
+	return out, iter.Error()
 }
 
-// About follows a topic's ABOUT edges, newest memory first. Ids are assigned
-// in creation order, so walking the edges backwards needs no sort.
+// About follows a topic's ABOUT edges in the visible scopes, newest memory
+// first.
 func (s *Store) About(topic string, limit int) ([]Memory, error) {
-	prefix := topicEdgesPrefix(normalizeTopic(topic))
-	ids, err := s.edgeIDs(prefix, true, limit)
+	topic = normalizeTopic(topic)
+	var prefixes [][]byte
+	for _, scope := range s.visibleScopes() {
+		prefixes = append(prefixes, topicEdgesPrefix(scope, topic))
+	}
+	return s.newest(prefixes, limit)
+}
+
+// Recent returns the newest memories in the visible scopes, following their
+// IN edges from the end.
+func (s *Store) Recent(limit int) ([]Memory, error) {
+	var prefixes [][]byte
+	for _, scope := range s.visibleScopes() {
+		prefixes = append(prefixes, scopeEdgesPrefix(scope))
+	}
+	return s.newest(prefixes, limit)
+}
+
+func (s *Store) newest(prefixes [][]byte, limit int) ([]Memory, error) {
+	ids, err := s.newestIDs(prefixes, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -616,56 +741,79 @@ func (s *Store) About(topic string, limit int) ([]Memory, error) {
 	return out, nil
 }
 
-// edgeIDs lists the memory ids at the end of a topic's edges; limit 0 means all.
-func (s *Store) edgeIDs(prefix []byte, reverse bool, limit int) ([]ID, error) {
-	iter, err := s.db.NewIter(&pebble.IterOptions{LowerBound: prefix, UpperBound: prefixEnd(prefix)})
-	if err != nil {
-		return nil, err
+// newestIDs merges edge ranges that each end in a memory id, newest id
+// first; limit 0 means all. Ids sort in creation order, so walking the
+// ranges backwards needs no sort.
+func (s *Store) newestIDs(prefixes [][]byte, limit int) ([]ID, error) {
+	type cursor struct {
+		iter   *pebble.Iterator
+		prefix []byte
+		valid  bool
 	}
-	defer iter.Close()
-	valid, step := iter.First(), iter.Next
-	if reverse {
-		valid, step = iter.Last(), iter.Prev
-	}
-	var ids []ID
-	for ; valid && (limit == 0 || len(ids) < limit); valid = step() {
-		if key := iter.Key(); len(key) == len(prefix)+len(ID{}) {
-			var id ID
-			copy(id[:], key[len(prefix):])
-			ids = append(ids, id)
+	cursors := make([]*cursor, 0, len(prefixes))
+	defer func() {
+		for _, c := range cursors {
+			c.iter.Close()
 		}
-	}
-	return ids, iter.Error()
-}
-
-// Recent returns the newest memories, walking memory nodes from the end.
-func (s *Store) Recent(limit int) ([]Memory, error) {
-	var records []memoryRecord
-	err := s.scanMemories(true, func(r memoryRecord) bool {
-		records = append(records, r)
-		return len(records) < limit
-	})
-	if err != nil {
-		return nil, err
-	}
-	out := make([]Memory, 0, len(records))
-	for _, r := range records {
-		topics, err := s.memoryTopics(r.ID)
+	}()
+	for _, prefix := range prefixes {
+		iter, err := s.db.NewIter(&pebble.IterOptions{LowerBound: prefix, UpperBound: prefixEnd(prefix)})
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, Memory{ID: r.ID, Text: r.Text, Topics: topics, Created: r.Created})
+		cursors = append(cursors, &cursor{iter: iter, prefix: prefix, valid: iter.Last()})
 	}
-	return out, nil
+	// Every key in these ranges is its prefix and an id; skip any other
+	// rather than misread it.
+	idOf := func(c *cursor) (ID, bool) {
+		var id ID
+		key := c.iter.Key()
+		if len(key) != len(c.prefix)+len(id) {
+			return id, false
+		}
+		copy(id[:], key[len(c.prefix):])
+		return id, true
+	}
+	var ids []ID
+	for limit == 0 || len(ids) < limit {
+		var best *cursor
+		var bestID ID
+		for _, c := range cursors {
+			for c.valid {
+				if id, ok := idOf(c); ok {
+					if best == nil || bestID.Less(id) {
+						best, bestID = c, id
+					}
+					break
+				}
+				c.valid = c.iter.Prev()
+			}
+		}
+		if best == nil {
+			break
+		}
+		ids = append(ids, bestID)
+		best.valid = best.iter.Prev()
+	}
+	for _, c := range cursors {
+		if err := c.iter.Error(); err != nil {
+			return nil, err
+		}
+	}
+	return ids, nil
 }
 
-// Topics lists topics with how many memories each has, from the counts on
-// topic nodes. With relatedTo, it counts the topics of memories about that
-// one, which includes relatedTo itself.
+// Topics lists the topics of visible memories with how many memories each
+// has, from the counts on topic nodes. With relatedTo, it counts the topics
+// of visible memories about that one, which includes relatedTo itself.
 func (s *Store) Topics(relatedTo string) ([][2]string, error) {
 	counts := make(map[string]int)
 	if relatedTo = normalizeTopic(relatedTo); relatedTo != "" {
-		ids, err := s.edgeIDs(topicEdgesPrefix(relatedTo), false, 0)
+		var prefixes [][]byte
+		for _, scope := range s.visibleScopes() {
+			prefixes = append(prefixes, topicEdgesPrefix(scope, relatedTo))
+		}
+		ids, err := s.newestIDs(prefixes, 0)
 		if err != nil {
 			return nil, err
 		}
@@ -679,15 +827,18 @@ func (s *Store) Topics(relatedTo string) ([][2]string, error) {
 			}
 		}
 	} else {
-		iter, err := s.db.NewIter(&pebble.IterOptions{LowerBound: topicPrefix, UpperBound: prefixEnd(topicPrefix)})
-		if err != nil {
-			return nil, err
-		}
-		for iter.First(); iter.Valid(); iter.Next() {
-			counts[string(iter.Key()[len(topicPrefix):])] = int(binary.BigEndian.Uint64(iter.Value()))
-		}
-		if err = errors.Join(iter.Error(), iter.Close()); err != nil {
-			return nil, err
+		for _, scope := range s.visibleScopes() {
+			prefix := scopeTopicsPrefix(scope)
+			iter, err := s.db.NewIter(&pebble.IterOptions{LowerBound: prefix, UpperBound: prefixEnd(prefix)})
+			if err != nil {
+				return nil, err
+			}
+			for iter.First(); iter.Valid(); iter.Next() {
+				counts[string(iter.Key()[len(prefix):])] += int(binary.BigEndian.Uint64(iter.Value()))
+			}
+			if err = errors.Join(iter.Error(), iter.Close()); err != nil {
+				return nil, err
+			}
 		}
 	}
 	names := make([]string, 0, len(counts))

@@ -47,7 +47,7 @@ func seed(b *testing.B, n int) *Db {
 			for j := range topics {
 				topics[j] = fmt.Sprintf("topic%d", r.Intn(50))
 			}
-			if _, err := s.remember(strings.Join(words, " "), topics, int64(1_700_000_000+i), pebble.NoSync); err != nil {
+			if _, err := s.remember(strings.Join(words, " "), topics, GlobalScope, int64(1_700_000_000+i), pebble.NoSync); err != nil {
 				return "", err
 			}
 		}

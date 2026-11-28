@@ -102,32 +102,17 @@ func (s *Store) migrateV3(from uint64) error {
 	return s.migrateLegacy(from, legacy)
 }
 
-// migrateLegacy rewrites a database from schema from as the current schema,
-// with every memory given a new id. It runs with the database lock held,
-// first saves a checkpoint beside the database, and applies the whole rewrite,
-// including the version bump, in one batch: an interrupted migration leaves
-// the old database intact and runs again on the next open.
+// migrateLegacy rewrites a database from schema from (v1 to v3) as the
+// current schema, with every memory given a new id.
 func (s *Store) migrateLegacy(from uint64, old []legacyMemory) error {
-	backup := fmt.Sprintf("%s.v%d-backup-%s", s.path, from, now().UTC().Format("20060102T150405Z"))
-	if err := s.db.Checkpoint(backup, pebble.WithFlushedWAL()); err != nil {
-		return fmt.Errorf("back up before migrating to schema v%d: %w", schemaVersion, err)
-	}
-	if err := os.Chmod(backup, 0o700); err != nil {
-		return fmt.Errorf("secure migration backup: %w", err)
-	}
-
 	migrated := make([]Memory, 0, len(old))
-	counts := map[string]uint64{}
 	for _, m := range old {
 		topics := normalizeTopics(m.Topics)
 		id, err := legacyID(m.Created, m.ID, m.Text, topics)
 		if err != nil {
 			return err
 		}
-		migrated = append(migrated, Memory{ID: id, Text: m.Text, Topics: topics, Created: m.Created})
-		for _, topic := range topics {
-			counts[topic]++
-		}
+		migrated = append(migrated, Memory{ID: id, Text: m.Text, Topics: topics, Created: m.Created, Scope: GlobalScope})
 	}
 	slices.SortFunc(migrated, func(a, b Memory) int {
 		if a.ID.Less(b.ID) {
@@ -138,10 +123,37 @@ func (s *Store) migrateLegacy(from uint64, old []legacyMemory) error {
 		}
 		return 0
 	})
+	return s.rewriteGraph(from, migrated)
+}
+
+// migrateV4 rewrites a v4 database as v5. Memory nodes and memory -> topic
+// edges have the same keys in both, and a v4 memory node has no scope, so
+// allMemories reads them as global; ids and tombstones are kept.
+func (s *Store) migrateV4() error {
+	memories, err := s.allMemories()
+	if err != nil {
+		return err
+	}
+	return s.rewriteGraph(4, memories)
+}
+
+// rewriteGraph replaces the graph and index with memories, all in the global
+// scope. It runs with the database lock held, first saves a checkpoint beside
+// the database, and applies the whole rewrite, including the version bump, in
+// one batch: an interrupted migration leaves the old database intact and runs
+// again on the next open. Tombstones are left as they are.
+func (s *Store) rewriteGraph(from uint64, memories []Memory) error {
+	backup := fmt.Sprintf("%s.v%d-backup-%s", s.path, from, now().UTC().Format("20060102T150405Z"))
+	if err := s.db.Checkpoint(backup, pebble.WithFlushedWAL()); err != nil {
+		return fmt.Errorf("back up before migrating to schema v%d: %w", schemaVersion, err)
+	}
+	if err := os.Chmod(backup, 0o700); err != nil {
+		return fmt.Errorf("secure migration backup: %w", err)
+	}
 
 	batch := s.db.NewBatch()
 	defer batch.Close()
-	for _, prefix := range [][]byte{memoryPrefix, topicPrefix, edgePrefix, reversePrefix} {
+	for _, prefix := range [][]byte{memoryPrefix, scopeEdgePrefix, topicPrefix, edgePrefix, reversePrefix} {
 		if err := batch.DeleteRange(prefix, prefixEnd(prefix), nil); err != nil {
 			return err
 		}
@@ -149,7 +161,10 @@ func (s *Store) migrateLegacy(from uint64, old []legacyMemory) error {
 	if err := batch.Delete(legacyNextIDKey, nil); err != nil {
 		return err
 	}
-	for _, m := range migrated {
+	counts := map[string]uint64{}
+	for i := range memories {
+		m := &memories[i]
+		m.Scope, m.scope, m.moved = GlobalScope, 0, 0
 		encoded, err := json.Marshal(memoryRecord{ID: m.ID, Text: m.Text, Created: m.Created})
 		if err != nil {
 			return err
@@ -157,36 +172,40 @@ func (s *Store) migrateLegacy(from uint64, old []legacyMemory) error {
 		if err = batch.Set(memoryKey(m.ID), encoded, nil); err != nil {
 			return err
 		}
+		if err = batch.Set(scopeEdgeKey(0, m.ID), nil, nil); err != nil {
+			return err
+		}
 		for pos, topic := range m.Topics {
-			if err = putEdge(batch, m.ID, topic, pos); err != nil {
+			counts[topic]++
+			if err = putEdge(batch, 0, m.ID, topic, pos); err != nil {
 				return err
 			}
 		}
 	}
 	for topic, count := range counts {
-		if err := batch.Set(topicKey(topic), uint64Bytes(count), nil); err != nil {
+		if err := batch.Set(topicKey(0, topic), uint64Bytes(count), nil); err != nil {
 			return err
 		}
 	}
 	// Builds the search index and stamps the schema version.
-	if err := writeIndex(batch, migrated); err != nil {
+	if err := writeIndex(batch, memories); err != nil {
 		return err
 	}
 	if err := batch.Commit(pebble.Sync); err != nil {
 		return err
 	}
 
-	if err := s.verifyMigration(migrated, counts); err != nil {
+	if err := s.verifyMigration(memories, counts); err != nil {
 		return fmt.Errorf("migration to schema v%d did not verify (%w); the v%d database is preserved at %s", schemaVersion, err, from, backup)
 	}
-	fmt.Fprintf(os.Stderr, "malachi-memory: migrated %d memories from schema v%d to v%d; backup at %s\n", len(old), from, schemaVersion, backup)
+	fmt.Fprintf(os.Stderr, "malachi-memory: migrated %d memories from schema v%d to v%d; backup at %s\n", len(memories), from, schemaVersion, backup)
 	return nil
 }
 
 // verifyMigration reads the new graph back and checks it holds exactly the
-// expected memories, topics in order, and topic counts.
+// expected memories, all global, with topics in order, and topic counts.
 func (s *Store) verifyMigration(expected []Memory, counts map[string]uint64) error {
-	got, err := s.Memories()
+	got, err := s.allMemories()
 	if err != nil {
 		return err
 	}
@@ -195,9 +214,16 @@ func (s *Store) verifyMigration(expected []Memory, counts map[string]uint64) err
 	}
 	for i, m := range expected {
 		g := got[i]
-		if g.ID != m.ID || g.Text != m.Text || g.Created != m.Created || !slices.Equal(g.Topics, m.Topics) {
+		if g.ID != m.ID || g.Text != m.Text || g.Created != m.Created || g.Scope != GlobalScope || !slices.Equal(g.Topics, m.Topics) {
 			return fmt.Errorf("memory %s differs", m.ID)
 		}
+	}
+	recent, err := s.Recent(len(expected) + 1)
+	if err != nil {
+		return err
+	}
+	if len(recent) != len(expected) {
+		return fmt.Errorf("%d memories in the global scope, want %d", len(recent), len(expected))
 	}
 	topics, err := s.Topics("")
 	if err != nil {

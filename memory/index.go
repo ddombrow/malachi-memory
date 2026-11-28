@@ -13,9 +13,13 @@ import (
 // The search index is an inverted index derived from memory nodes and their
 // topics. It can be deleted and rebuilt at any time; see rebuildIndex.
 //
-//	p/<term>\x00<id>    posting: uvarint tf, uvarint doc length, varint created
-//	meta/doc-count      number of memories (uint64)
+//	p/<term>\x00<id>    posting: uvarint tf, uvarint doc length, varint created, uvarint scope#
+//	d/<scope#>          number of memories in a scope, if any (uint64)
 //	meta/index-version  version of the tokenizer and posting format (uint64)
+//
+// Search counts only the memories a session can see, so BM25's document
+// count and document frequencies are those of the visible scopes, and a large
+// other scope does not change a session's rankings.
 //
 // A memory's terms are tokenize(text + " " + topics), as BM25 scores them.
 // Terms are letters and digits only, so \x00 ends a term unambiguously.
@@ -24,13 +28,18 @@ import (
 
 // indexVersion changes whenever tokenize or the posting format changes; a
 // read-write open that finds another version rebuilds the index.
-const indexVersion = 2
+const indexVersion = 3
 
 var (
 	postingPrefix   = []byte("p/")
-	docCountKey     = []byte("meta/doc-count")
+	docCountPrefix  = []byte("d/")
 	indexVersionKey = []byte("meta/index-version")
+
+	// legacyDocCountKey is index v1 and v2's single document count.
+	legacyDocCountKey = []byte("meta/doc-count")
 )
+
+func docCountKey(scope uint64) []byte { return concat(docCountPrefix, uint64Bytes(scope)) }
 
 func termPrefix(term string) []byte { return concat(postingPrefix, []byte(term), []byte{0}) }
 func postingKey(term string, id ID) []byte {
@@ -50,13 +59,14 @@ func memoryTerms(text string, topics []string) (map[string]int, int) {
 
 // indexMemory adds a memory's postings to batch. It does not change the
 // document count.
-func indexMemory(batch *pebble.Batch, id ID, text string, topics []string, created int64) error {
-	tf, length := memoryTerms(text, topics)
+func indexMemory(batch *pebble.Batch, m memoryRecord, topics []string) error {
+	tf, length := memoryTerms(m.Text, topics)
 	for term, count := range tf {
 		value := binary.AppendUvarint(nil, uint64(count))
 		value = binary.AppendUvarint(value, uint64(length))
-		value = binary.AppendVarint(value, created)
-		if err := batch.Set(postingKey(term, id), value, nil); err != nil {
+		value = binary.AppendVarint(value, m.Created)
+		value = binary.AppendUvarint(value, m.Scope)
+		if err := batch.Set(postingKey(term, m.ID), value, nil); err != nil {
 			return err
 		}
 	}
@@ -73,36 +83,41 @@ func unindexMemory(batch *pebble.Batch, m *Memory) error {
 	return nil
 }
 
-// addDocCount adjusts the document count in batch by delta.
-func (s *Store) addDocCount(batch *pebble.Batch, delta int) error {
-	n, err := s.getUint(docCountKey)
+// addDocCount adjusts a scope's document count in batch by delta, deleting
+// it at zero as a rebuild would leave it.
+func (s *Store) addDocCount(batch *pebble.Batch, scope uint64, delta int) error {
+	key := docCountKey(scope)
+	n, err := s.getUint(key)
 	if err != nil {
 		return err
 	}
-	if delta < 0 && n < uint64(-delta) {
-		n = 0
-	} else {
-		n = uint64(int64(n) + int64(delta))
+	if delta < 0 && n <= uint64(-delta) {
+		return batch.Delete(key, nil)
 	}
-	return batch.Set(docCountKey, uint64Bytes(n), nil)
+	return batch.Set(key, uint64Bytes(uint64(int64(n)+int64(delta))), nil)
 }
 
 // writeIndex replaces the whole index in batch with postings for memories,
 // and stamps the index and schema versions.
 func writeIndex(batch *pebble.Batch, memories []Memory) error {
-	if err := batch.DeleteRange(postingPrefix, prefixEnd(postingPrefix), nil); err != nil {
-		return err
-	}
-	for _, m := range memories {
-		if err := indexMemory(batch, m.ID, m.Text, m.Topics, m.Created); err != nil {
+	for _, prefix := range [][]byte{postingPrefix, docCountPrefix} {
+		if err := batch.DeleteRange(prefix, prefixEnd(prefix), nil); err != nil {
 			return err
 		}
 	}
-	for key, value := range map[string]uint64{
-		string(docCountKey):      uint64(len(memories)),
-		string(indexVersionKey):  indexVersion,
-		string(schemaVersionKey): schemaVersion,
-	} {
+	if err := batch.Delete(legacyDocCountKey, nil); err != nil {
+		return err
+	}
+	counts := map[string]uint64{}
+	for _, m := range memories {
+		if err := indexMemory(batch, memoryRecord{ID: m.ID, Text: m.Text, Created: m.Created, Scope: m.scope}, m.Topics); err != nil {
+			return err
+		}
+		counts[string(docCountKey(m.scope))]++
+	}
+	counts[string(indexVersionKey)] = indexVersion
+	counts[string(schemaVersionKey)] = schemaVersion
+	for key, value := range counts {
 		if err := batch.Set([]byte(key), uint64Bytes(value), nil); err != nil {
 			return err
 		}
@@ -113,7 +128,7 @@ func writeIndex(batch *pebble.Batch, memories []Memory) error {
 // rebuildIndex rebuilds the index from the graph in one batch. It changes
 // nothing else, so it needs no backup.
 func (s *Store) rebuildIndex() error {
-	memories, err := s.Memories()
+	memories, err := s.allMemories()
 	if err != nil {
 		return err
 	}
@@ -144,8 +159,10 @@ type posting struct {
 	tf      int
 	length  int
 	created int64
+	scope   uint64
 }
 
+// postings returns a term's postings in the visible scopes.
 func (s *Store) postings(term string) ([]posting, error) {
 	prefix := termPrefix(term)
 	iter, err := s.db.NewIter(&pebble.IterOptions{LowerBound: prefix, UpperBound: prefixEnd(prefix)})
@@ -164,27 +181,37 @@ func (s *Store) postings(term string) ([]posting, error) {
 		tf, n1 := binary.Uvarint(value)
 		length, n2 := binary.Uvarint(value[max(n1, 0):])
 		created, n3 := binary.Varint(value[max(n1+n2, 0):])
-		if n1 <= 0 || n2 <= 0 || n3 <= 0 {
+		scope, n4 := binary.Uvarint(value[max(n1+n2+n3, 0):])
+		if n1 <= 0 || n2 <= 0 || n3 <= 0 || n4 <= 0 {
 			return nil, fmt.Errorf("corrupt posting %q", key)
 		}
-		out = append(out, posting{id, int(tf), int(length), created})
+		if !s.visible(scope) {
+			continue
+		}
+		out = append(out, posting{id, int(tf), int(length), created, scope})
 	}
 	return out, iter.Error()
 }
 
-// Search ranks memories by BM25 over their text and topics, reading only the
-// posting lists of the query's terms. Scores and ordering match a scan of
-// every memory exactly (see scanSearch in the tests): each memory's score
-// sums the same terms in the same order, so even float rounding agrees.
+// Search ranks visible memories by BM25 over their text and topics, reading
+// only the posting lists of the query's terms. Scores and ordering match a
+// scan of every visible memory exactly (see scanSearch in the tests): each
+// memory's score sums the same terms in the same order, so even float
+// rounding agrees.
 func (s *Store) Search(query string, limit int) ([]Memory, error) {
 	terms := tokenize(query)
 	if len(terms) == 0 || limit <= 0 {
 		return nil, nil
 	}
-	n, err := s.getUint(docCountKey)
-	if err != nil {
-		return nil, err
+	var n uint64
+	for _, scope := range s.visibleScopes() {
+		count, err := s.getUint(docCountKey(scope))
+		if err != nil {
+			return nil, err
+		}
+		n += count
 	}
+	var err error
 	lists := map[string][]posting{}
 	scores := map[ID]*searchHit{}
 	for _, term := range terms {

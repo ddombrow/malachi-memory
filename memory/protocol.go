@@ -127,7 +127,7 @@ func toolDefinitions() []map[string]any {
 	limit := map[string]any{"type": "integer", "description": "Most memories to return (default 10)", "minimum": 1, "maximum": maxLimit}
 	readOnly := map[string]any{"readOnlyHint": true}
 	return []map[string]any{
-		{"name": "remember", "description": "Store a durable fact, preference or decision, in one or two plain sentences, with topics to find it by (e.g. a project name, a language, \"testing\"). Check recall first so the same fact is not stored twice.", "inputSchema": map[string]any{"type": "object", "properties": map[string]any{"text": map[string]any{"type": "string", "description": "The memory, self-contained"}, "topics": map[string]any{"type": "array", "items": map[string]string{"type": "string"}, "description": "Short topic names, lowercase"}}, "required": []string{"text"}}},
+		{"name": "remember", "description": "Store a durable fact, preference or decision, in one or two plain sentences, with topics to find it by (e.g. a project name, a language, \"testing\"). Check recall first so the same fact is not stored twice.", "inputSchema": map[string]any{"type": "object", "properties": map[string]any{"text": map[string]any{"type": "string", "description": "The memory, self-contained"}, "topics": map[string]any{"type": "array", "items": map[string]string{"type": "string"}, "description": "Short topic names, lowercase"}, "global": map[string]string{"type": "boolean", "description": "Store for every project, not only the current one: for preferences and conventions that apply everywhere"}}, "required": []string{"text"}}},
 		{"name": "recall", "description": "Find memories: by search words (query), by topic, or, with neither, the most recent.", "inputSchema": map[string]any{"type": "object", "properties": map[string]any{"query": map[string]string{"type": "string", "description": "Words to search for"}, "topic": map[string]string{"type": "string", "description": "A topic name"}, "limit": limit}}, "annotations": readOnly},
 		{"name": "forget", "description": "Delete a memory by its id (the id after # that recall shows), when it is wrong or out of date.", "inputSchema": map[string]any{"type": "object", "properties": map[string]any{"id": map[string]string{"type": "string", "description": "The memory id recall shows after #"}}, "required": []string{"id"}}, "annotations": map[string]any{"destructiveHint": true}},
 		{"name": "topics", "description": "List topics with how many memories each has; with related_to, the topics that share memories with that one.", "inputSchema": map[string]any{"type": "object", "properties": map[string]any{"related_to": map[string]string{"type": "string"}}}, "annotations": readOnly},
@@ -246,9 +246,17 @@ func callTool(s *Store, name string, args map[string]any) (string, error) {
 		case []string:
 			topics = raw
 		}
-		id, err := s.Remember(text, topics)
+		remember := s.Remember
+		global, _ := args["global"].(bool)
+		if global {
+			remember = s.RememberGlobal
+		}
+		id, err := remember(text, topics)
 		if err != nil {
 			return "", err
+		}
+		if global && s.scope != GlobalScope {
+			return fmt.Sprintf("Remembered #%s (global).", id), nil
 		}
 		return fmt.Sprintf("Remembered #%s.", id), nil
 	case "recall":
@@ -269,7 +277,7 @@ func callTool(s *Store, name string, args map[string]any) (string, error) {
 		}
 		lines := make([]string, len(found))
 		for i, m := range found {
-			lines[i] = showMemory(m)
+			lines[i] = showMemory(m, s.scope)
 		}
 		return strings.Join(lines, "\n"), nil
 	case "forget":
@@ -314,10 +322,17 @@ func callTool(s *Store, name string, args map[string]any) (string, error) {
 	}
 }
 
-func showMemory(m Memory) string {
+// showMemory formats a memory for recall in a session in scope. A memory
+// from another scope names it after the date, so that in a project the model
+// can tell what applies everywhere ("global").
+func showMemory(m Memory, scope string) string {
 	topics := ""
 	if len(m.Topics) > 0 {
 		topics = " [" + strings.Join(m.Topics, ", ") + "]"
 	}
-	return fmt.Sprintf("#%s (%s)%s %s", m.ID, time.Unix(m.Created, 0).UTC().Format("2006-01-02"), topics, m.Text)
+	date := time.Unix(m.Created, 0).UTC().Format("2006-01-02")
+	if m.Scope != scope {
+		date += ", " + m.Scope
+	}
+	return fmt.Sprintf("#%s (%s)%s %s", m.ID, date, topics, m.Text)
 }
